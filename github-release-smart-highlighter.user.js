@@ -2,9 +2,9 @@
 // @name:zh-CN        GitHub Release 智能高亮与自动定位
 // @name              GitHub Release Smart Highlighter
 // @namespace         https://github.com/hijos/github-release-smart-highlighter
-// @version           0.1.0
+// @version           0.2.0
 // @description       Automatically jump to and highlight the best GitHub Release installer matching your OS & architecture.
-// @description:zh-CN 进入 GitHub Release 页面后自动预加载并展开全部最新版本 Assets，支持分别配置桌面端与移动端目标系统并双色高亮，顶部悬浮栏支持一键切换定位与直达下载。
+// @description:zh-CN 自动展开并定位最新版本的推荐安装包，滚动到旧版本时展开并高亮其 Assets，支持桌面端与移动端独立配置。
 // @author            hijos
 // @license           MIT
 // @homepageURL       https://github.com/hijos/github-release-smart-highlighter
@@ -78,6 +78,8 @@
     const containerCacheMap = new WeakMap();
     const containerLoadState = new WeakMap();
     const userCollapsedDetails = new WeakSet();
+    const visibleAssetContainers = new WeakSet();
+    const watchedAssetContainers = new Set();
     const boundNavBars = new WeakSet();
     const activeAbortControllers = new Set();
     const inFlightUrlPromises = new Map();
@@ -2542,10 +2544,10 @@
     }
 
     // 统一容器附件加载与展开状态机：返回 'ready' | 'loading' | 'partial' | 'failed'
-    function ensureContainerAssetsLoaded(container, { isPrimary = false, generation = routeGeneration } = {}) {
+    function ensureContainerAssetsLoaded(container, generation) {
         if (!container) return 'ready';
 
-        if (isPrimary && container.tagName === 'DETAILS' && !container.open && !userCollapsedDetails.has(container)) {
+        if (container.tagName === 'DETAILS' && !container.open && !userCollapsedDetails.has(container)) {
             container.open = true;
         }
 
@@ -2568,18 +2570,6 @@
         // 阶段一：若存在 <include-fragment>，完全由 Fragment 流程托管（避免与按钮兜底并发双发）
         const fragment = activateDeferredFragment(container);
         if (fragment) {
-            if (!isPrimary) {
-                // 非主容器仅在用户已展开时激活原生 eager 加载
-                if (fragment.dataset.ghRshEventsBound !== '1') {
-                    fragment.dataset.ghRshEventsBound = '1';
-                    const onSettled = () => scheduleScan(50);
-                    fragment.addEventListener('load', onSettled, { once: true });
-                    fragment.addEventListener('loadend', onSettled, { once: true });
-                    fragment.addEventListener('error', onSettled, { once: true });
-                }
-                return 'loading';
-            }
-
             const now = performance.now();
             if (state.phase !== 'fragment') {
                 state.phase = 'fragment';
@@ -2747,10 +2737,6 @@
             state.phase = 'done';
             state.status = 'ready';
             return 'ready';
-        }
-
-        if (!isPrimary) {
-            return 'partial';
         }
 
         if (state.status === 'partial' || state.status === 'failed') {
@@ -3163,6 +3149,31 @@
         }
     }
 
+    // 只在非主版本的 Assets 面板进入可视区后开始加载，避免下方版本同时发起请求。
+    const assetViewportObserver = new IntersectionObserver((entries) => {
+        if (!isReleasePage() || getPageKey() !== lastKnownPageKey) return;
+        for (const { target, isIntersecting } of entries) {
+            if (!isIntersecting || !target.isConnected || !watchedAssetContainers.has(target)) continue;
+            watchedAssetContainers.delete(target);
+            assetViewportObserver.unobserve(target);
+            visibleAssetContainers.add(target);
+            scheduleScan(0);
+        }
+    });
+
+    function syncAssetViewportObserver(pendingContainers = new Set()) {
+        for (const container of watchedAssetContainers) {
+            if (pendingContainers.has(container)) continue;
+            assetViewportObserver.unobserve(container);
+            watchedAssetContainers.delete(container);
+        }
+        for (const container of pendingContainers) {
+            if (watchedAssetContainers.has(container)) continue;
+            watchedAssetContainers.add(container);
+            assetViewportObserver.observe(container);
+        }
+    }
+
     function scanAndHighlight() {
         if (!syncObserverState()) {
             return;
@@ -3176,6 +3187,7 @@
         injectStyles();
 
         if (!desktopProfile && !mobileProfile) {
+            syncAssetViewportObserver();
             clearCurrentSelection();
             const bothExplicitlyOff = userSettings.desktopOs === 'off' && userSettings.mobileOs === 'off';
             updateNavBarState({
@@ -3199,6 +3211,7 @@
 
         const containers = getReleaseAssetContainers();
         if (containers.length === 0) {
+            syncAssetViewportObserver();
             clearCurrentSelection();
             currentScanContext = { profiles, primaryLoadStatus: 'ready', scopeTitle: '当前版本', totalRows: 0 };
             const hasReleaseRoot = document.querySelector('#repo-content-turbo-frame, main');
@@ -3220,6 +3233,7 @@
 
         // Tag 页 SPA 切换期间若 DOM 仍保留旧 Tag 附件，等待新内容替换，不消耗新页自动定位
         if (primaryContainer && !doesContainerMatchCurrentTag(primaryContainer)) {
+            syncAssetViewportObserver();
             clearCurrentSelection();
             updateNavBarState({
                 statusText: `正在切换至目标版本…`
@@ -3227,23 +3241,29 @@
             return;
         }
 
-        const primaryLoadStatus = ensureContainerAssetsLoaded(primaryContainer, {
-            isPrimary: true,
-            generation
-        });
+        const primaryLoadStatus = ensureContainerAssetsLoaded(primaryContainer, generation);
 
         let primaryDesktopBest = null;
         let primaryMobileBest = null;
+        const pendingContainers = new Set();
+        const isTurboPreview = document.documentElement.hasAttribute('data-turbo-preview');
         for (const container of containers) {
-            if (container !== primaryContainer && (container.tagName !== 'DETAILS' || container.open)) {
-                ensureContainerAssetsLoaded(container, { isPrimary: false, generation });
-            }
-            const matched = highlightSingleContainer(container, profiles, repo);
             if (container === primaryContainer) {
+                const matched = highlightSingleContainer(container, profiles, repo);
                 primaryDesktopBest = matched.desktop;
                 primaryMobileBest = matched.mobile;
+                continue;
+            }
+            if (isTurboPreview || userCollapsedDetails.has(container)) continue;
+            // 手动展开的面板立即处理，其他面板等到进入可视区。
+            if (container.open || visibleAssetContainers.has(container)) {
+                ensureContainerAssetsLoaded(container, generation);
+                highlightSingleContainer(container, profiles, repo);
+            } else {
+                pendingContainers.add(container);
             }
         }
+        syncAssetViewportObserver(pendingContainers);
 
         currentDesktopBest = primaryDesktopBest;
         currentMobileBest = primaryMobileBest;
@@ -3310,7 +3330,6 @@
         renderNavBarForCurrentSelection({ scrollOnSwitch: false });
 
         if (currentBestRow) {
-            const isTurboPreview = document.documentElement.hasAttribute('data-turbo-preview');
             const isForcedScroll = forceScrollNextScanPageKey === pageKey;
 
             if (
@@ -3446,6 +3465,7 @@
 
     function syncObserverState() {
         if (!isReleasePage()) {
+            syncAssetViewportObserver();
             if (observedTarget) {
                 observer.disconnect();
                 observedTarget = null;
@@ -3542,6 +3562,7 @@
         const nextPageKey = getPageKey();
         const pathChanged = nextPageKey !== lastKnownPageKey;
         if (pathChanged) {
+            syncAssetViewportObserver();
             lastKnownPageKey = nextPageKey;
             routeGeneration++;
             abortAllPendingFetches();
@@ -3562,6 +3583,7 @@
 
     // Turbo 缓存快照前移除临时 UI 与高亮，防止克隆节点带入过期状态
     document.addEventListener('turbo:before-cache', () => {
+        syncAssetViewportObserver();
         abortAllPendingFetches();
         clearCurrentSelection();
         document.getElementById(NAV_BAR_ID)?.remove();
